@@ -19,8 +19,11 @@
  * - `slack_post_message` — a tool so the agent can post to Slack first, for
  *   example to a channel the owner names in a chat.
  *
- * Settings (`ctx.config`): `botToken` (`xoxb-…`) and `signingSecret`. Both are
- * secret, so `GET /extensions` only says whether one is saved.
+ * Settings: `botToken` (`xoxb-…`) and `signingSecret`, both secret, so
+ * `GET /extensions` only says whether one is saved. `ownagent` hands them to
+ * `onConfig()` when the tools are installed and again when the owner saves,
+ * which is how `slack_post_message` knows the token; `fetch` gets the same
+ * settings as `ctx.config` and refreshes them on a signed request.
  */
 import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
 
@@ -64,9 +67,18 @@ export interface ExtensionHttpContext {
 	waitUntil(promise: Promise<unknown>): void;
 }
 
-/** ownagent's `OwnExtension`: pi-durable's `Extension` plus settings and a route. */
+/** ownagent's `OwnExtension`: pi-durable's `Extension` plus settings, a hook, and a route. */
 export interface OwnExtension extends Extension {
 	readonly config?: readonly ExtensionConfigField[];
+	/**
+	 * Be told the saved settings: `ownagent` calls it right before it installs
+	 * the tools (a start-up restore, or the switch turned on) and again after the
+	 * owner saves while the extension is on. It is synchronous — keep the value
+	 * in memory and leave anything slower to a tool's `execute()` — and it
+	 * returns nothing, `undefined` rather than `void`, so an `async` hook is a
+	 * type error instead of a promise nobody waits for.
+	 */
+	onConfig?: (config: Readonly<Record<string, string>>) => undefined;
 	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
 }
 
@@ -79,10 +91,10 @@ export const SLACK_CONFIG_FIELDS: readonly ExtensionConfigField[] = [
 ];
 
 /**
- * The settings the extension last saw.
+ * The settings the tools are using right now.
  *
- * `ownagent` hands an extension's settings to its `fetch` and not to its tools,
- * so the last request remembers them for `slack_post_message`. A host that
+ * `onConfig()` writes them whenever ownagent installs the tools or the owner
+ * saves, and a signed request refreshes them from its `ctx.config`. A host that
  * already knows them can push them with `setSlackConfig()`.
  */
 let savedConfig: Readonly<Record<string, string>> = {};
@@ -339,7 +351,8 @@ export async function handleSlackRequest(
 		return jsonError(404, `no route at /ext/slack${context.subpath}; the Events API URL is /ext/slack/events`);
 	}
 
-	// The tools cannot see `ctx.config`, so a signed request remembers it for them.
+	// The tools read what `onConfig()` stored; a signed request keeps it current
+	// for a host that has not called the hook yet.
 	const config = context.config ?? {};
 
 	const body = await request.text();
@@ -435,8 +448,8 @@ function failed(text: string): SlackToolResult {
 
 /**
  * `slack_post_message`: the agent posts to Slack itself, rather than only
- * answering a message someone sent. The token is the one the last signed
- * request saw (`setSlackConfig()`).
+ * answering a message someone sent. The token is the one `onConfig()` last
+ * handed over (or a signed request refreshed).
  */
 export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; readonly apiBase?: string; readonly token?: () => string } = {}): SlackTool {
 	const token = options.token ?? (() => savedConfig.botToken ?? "");
@@ -510,6 +523,10 @@ export function createSlackExtension(options: SlackExtensionOptions = {}): OwnEx
 		name: "slack",
 		config: SLACK_CONFIG_FIELDS,
 		tools,
+		// A block body: the hook must stay synchronous and return nothing.
+		onConfig: (config) => {
+			setSlackConfig(config);
+		},
 		fetch: (request, context) =>
 			handleSlackRequest(request, context, { fetch: callFetch, now, apiBase, run: (input) => context.run(input) })
 	};

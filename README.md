@@ -6,9 +6,9 @@ posted back into the same Slack thread. The agent can also post to Slack on its 
 `slack_post_message` tool.
 
 The package is an `OwnExtension` — pi-durable's `Extension` plus the settings an owner fills in the
-Extensions drawer and an HTTP route under `/ext/slack`. It uses only Web Standards (`fetch`,
-`Request`, `Response`, `crypto.subtle`), so the same source bundles into a Cloudflare Worker and
-into the Node server.
+Extensions drawer, an `onConfig()` hook that hands those settings to the extension, and an HTTP
+route under `/ext/slack`. It uses only Web Standards (`fetch`, `Request`, `Response`,
+`crypto.subtle`), so the same source bundles into a Cloudflare Worker and into the Node server.
 
 ## What it brings
 
@@ -16,6 +16,7 @@ into the Node server.
 |---|---|
 | `POST /ext/slack/events` | Slack's Events API endpoint. Verifies Slack's signature, answers `url_verification`, ignores retries and bot messages, and turns an `app_mention` or a DM into `ctx.run()`. |
 | `slack_post_message` tool | `{ channel, text, thread_ts? }` — post as the bot, with a clear error when no token is saved. |
+| `onConfig()` hook | `ownagent` calls it with the saved settings right before it installs the tools and again whenever the owner saves, so the tool knows the token from the moment the extension is on — no request to `/ext/slack/events` needed. |
 | Settings | `botToken` (Slack's `SLACK_BOT_TOKEN`, `xoxb-…`) and `signingSecret` (`SLACK_SIGNING_SECRET`), both secret: `GET /extensions` says only whether one is saved. |
 
 ## Bundle it into an agent
@@ -56,6 +57,7 @@ point is TypeScript, which `--ext` bundles).
    Then under **Subscribe to bot events** add `app_mention` and `message.im`, and **Save Changes**.
 6. **Install App** → **Install to Workspace** → copy the **Bot User OAuth Token** (`xoxb-…`).
 7. Back in the agent's **Extensions** drawer → paste the **Bot Token (xoxb-...)** → **Save**.
+   The agent hands the new settings to the extension as it saves, so the tool can post right away.
 8. In Slack, invite the bot to a channel (`/invite @yourbot`) and mention it, or send it a direct
    message.
 
@@ -112,8 +114,10 @@ npm run typecheck # tsc --noEmit
 
 - Text only: files and images are not uploaded or downloaded.
 - One bot token and one signing secret per agent (one Slack app installation).
-- An `OwnExtension`'s settings reach its `fetch`, not its tools. The tool therefore reads the token
-  from the extension's last signed request; a host that already knows the settings can push them
-  with `setSlackConfig({ botToken, signingSecret })`.
+- Settings reach the tools through `onConfig()`: `ownagent` calls it when it installs the
+  extension's tools (a start-up restore, or the switch turned on) and again after the owner saves,
+  and the extension keeps them in memory for `slack_post_message`. A signed request also refreshes
+  them from its `ctx.config`, and a host that already knows the settings can push them with
+  `setSlackConfig({ botToken, signingSecret })`.
 - The agent answers in the channel it was addressed in; it does not start conversations with people
   who have not written to it.

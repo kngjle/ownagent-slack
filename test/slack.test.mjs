@@ -5,6 +5,7 @@
 //  - 봇 메시지 무시, app_mention·DM 만 처리, 멘션 태그 제거
 //  - 즉시 200 + waitUntil 안에서 ctx.run(스레드 매핑) → chat.postMessage 답장
 //  - slack_post_message 도구(토큰 없음·정상·Slack 오류)
+//  - onConfig 훅: 설정만 받아도 도구가 바로 동작한다
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
@@ -127,6 +128,7 @@ test("확장 모양: 이름·설정·도구가 규격과 같다", () => {
 	assert.deepEqual(slack.tools[0].parameters.required, ["channel", "text"]);
 	assert.deepEqual(Object.keys(slack.tools[0].parameters.properties), ["channel", "text", "thread_ts"]);
 	assert.equal(typeof slack.fetch, "function");
+	assert.equal(typeof slack.onConfig, "function");
 });
 
 // ── 서명 ────────────────────────────────────────────────────────────────
@@ -461,7 +463,7 @@ test("slack_post_message: 인자가 비었거나 Slack 이 거절하면 오류 �
 	assert.match(badGateway.output[0].text, /HTTP 504/);
 });
 
-test("도구는 마지막으로 받은 요청의 설정을 쓴다 (ownagent 는 fetch 에만 설정을 준다)", async () => {
+test("fetch 도 서명한 요청의 설정으로 도구의 설정을 새로 고친다", async () => {
 	const api = slackApi();
 	const slack = extension(api);
 	setSlackConfig(undefined);
@@ -473,6 +475,31 @@ test("도구는 마지막으로 받은 요청의 설정을 쓴다 (ownagent 는 
 	const result = await tool.execute({ channel: "C1", text: "설정 확인" }, {}, {});
 	assert.equal(result.isError, undefined);
 	assert.equal(api.calls[0].headers.Authorization, "Bearer xoxb-from-request");
+});
+
+test("onConfig: 설정만 받아도 /ext/slack/events 없이 도구가 그 토큰으로 동작한다", async () => {
+	setSlackConfig(undefined);
+	const api = slackApi();
+	const slack = extension(api);
+
+	// ownagent 가 도구를 설치하기 직전에 부르는 것과 같은 호출: 동기이고 반환값이 없다.
+	const returned = slack.onConfig({ botToken: "xoxb-from-onconfig", signingSecret: SECRET });
+	assert.equal(returned, undefined);
+	assert.equal(slackConfig().botToken, "xoxb-from-onconfig");
+
+	const tool = slack.tools[0];
+	const result = await tool.execute({ channel: "C0CHAN", text: "훅으로 받은 토큰" }, {}, {});
+	assert.equal(result.isError, undefined);
+	assert.equal(api.calls.length, 1);
+	assert.equal(api.calls[0].headers.Authorization, "Bearer xoxb-from-onconfig");
+	assert.deepEqual(api.calls[0].body, { channel: "C0CHAN", text: "훅으로 받은 토큰" });
+
+	// 저장된 값 없이 시작하면 훅은 빈 설정을 받는다. 그때는 예전 토큰을 쓰지 않는다.
+	slack.onConfig({});
+	const empty = await tool.execute({ channel: "C0CHAN", text: "hi" }, {}, {});
+	assert.equal(empty.isError, true);
+	assert.match(empty.output[0].text, /Bot Token is not set/);
+	assert.equal(api.calls.length, 1, "토큰이 없으면 Slack 을 부르지 않는다");
 });
 
 test("서명이 틀린 요청은 도구의 설정을 바꾸지 않는다", async () => {
