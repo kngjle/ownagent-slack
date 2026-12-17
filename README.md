@@ -5,7 +5,7 @@ front of your agent: an `@mention` or a direct message becomes one agent turn, a
 posted back into the same Slack thread. The agent can also post to Slack on its own with the
 `slack_post_message` tool.
 
-The package is an `OwnExtension` — pi-durable's `Extension` plus the settings an owner fills in the
+The package is an `Extension` — pi-durable's `Extension` plus the settings an owner fills in the
 Extensions drawer, which `ownagent` hands to every call, and an HTTP route under `/ext/slack`. It uses
 only Web Standards (`fetch`, `Request`, `Response`, `crypto.subtle`), so the same source bundles into
 a Cloudflare Worker and into the Node server.

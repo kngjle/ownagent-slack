@@ -1,11 +1,12 @@
 /**
  * ownagent-slack — a Slack extension for `ownagent`.
  *
- * It is an `OwnExtension`: pi-durable's `Extension` plus the two things
- * `ownagent` adds — the settings its owner fills in the Extensions drawer, and
- * an HTTP route under `/ext/<name>`. Everything here is Web Standard
- * (`fetch`, `Request`, `Response`, `crypto.subtle`), so the same module bundles
- * into a Cloudflare Worker and into the Node server.
+ * It is an `Extension`: pi-durable's `Extension` (imported here as
+ * `PiExtension`) plus the two things `ownagent` adds — the settings its owner
+ * fills in the Extensions drawer, and an HTTP route under `/ext/<name>`.
+ * Everything here is Web Standard (`fetch`, `Request`, `Response`,
+ * `crypto.subtle`), so the same module bundles into a Cloudflare Worker and
+ * into the Node server.
  *
  * What it does:
  *
@@ -28,9 +29,9 @@
  */
 import type {
 	Agent,
-	Extension,
-	PromptInput,
-	PromptSection,
+	Extension as PiExtension,
+	PromptInput as PiPromptInput,
+	PromptSection as PiPromptSection,
 	ToolExecutionApi,
 	ToolRegistration
 } from "@earendil-works/pi-durable";
@@ -69,48 +70,54 @@ export interface ExtensionRunResult {
 
 /** `ToolRegistration["execute"]`'s parameters, so the `api` one can be narrowed. */
 type ToolExecute = ToolRegistration["execute"];
+/** pi-durable `PromptSection`'s `render` parameters, so the `input` one can be narrowed. */
+type SectionRender = PiPromptSection["render"];
 
 /**
  * A conversation's agent as an extension sees it: pi-durable's `Agent`, and
  * where the agent answers (`url`) — the origin the last request past the token
  * gate reached it on, absent until one has arrived.
  */
-export interface OwnAgent extends Agent<ToolRegistration<any>> {
+export interface AgentSnapshot extends Agent<ToolRegistration<any>> {
 	readonly url?: string;
 }
 
 /**
  * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
- * with this extension's saved settings as `config` and an `agent()` that knows
- * where the agent is.
+ * with this extension's saved settings as `config` and an `agent()` that answers
+ * with an `AgentSnapshot` — the agent, and where it is.
  */
-export interface OwnToolApi extends ToolExecutionApi {
+export interface ToolApi extends ToolExecutionApi {
 	/** The saved settings, secrets included, read at the moment of the call (`{}` when none are declared). */
 	readonly config: Readonly<Record<string, string>>;
-	agent(context: Parameters<ToolExecute>[2]): Promise<OwnAgent>;
+	agent(context: Parameters<ToolExecute>[2]): Promise<AgentSnapshot>;
 }
 
 /** A tool that reads the saved settings as `api.config`, at the moment of its call. */
-export type OwnTool = Omit<ToolRegistration, "execute"> & {
+export type Tool = Omit<ToolRegistration, "execute"> & {
 	execute(
 		args: Parameters<ToolExecute>[0],
-		api: OwnToolApi,
+		api: ToolApi,
 		context: Parameters<ToolExecute>[2]
 	): ReturnType<ToolExecute>;
 };
 
-/** The `input` a section's `render()` is handed: the agent, and the saved settings as `config`. */
-export type OwnPromptInput = Omit<PromptInput, "agent"> & {
-	readonly agent: OwnAgent;
+/**
+ * The `input` a section's `render()` is handed: pi-durable's `PromptInput`
+ * (`PiPromptInput`), whose `agent` is an `AgentSnapshot` and which adds the saved
+ * settings as `config`.
+ */
+export type PromptInput = Omit<PiPromptInput, "agent"> & {
+	readonly agent: AgentSnapshot;
 	readonly config: Readonly<Record<string, string>>;
 };
 
 /** A section that reads the saved settings as `input.config`, at the moment of its render. */
-export type OwnPromptSection = Omit<PromptSection, "render"> & {
+export type PromptSection = Omit<PiPromptSection, "render"> & {
 	render(
-		input: OwnPromptInput,
-		context: Parameters<PromptSection["render"]>[1]
-	): ReturnType<PromptSection["render"]>;
+		input: PromptInput,
+		context: Parameters<SectionRender>[1]
+	): ReturnType<SectionRender>;
 };
 
 /** What an extension's `fetch` gets for one request under `/ext/<name>`. */
@@ -126,14 +133,14 @@ export interface ExtensionHttpContext {
 }
 
 /**
- * ownagent's `OwnExtension`: pi-durable's `Extension` plus the settings its
- * owner fills in the drawer, the tools and sections that read them, and the
- * HTTP routes under `/ext/<name>`.
+ * ownagent's `Extension`: pi-durable's `Extension` (`PiExtension`) plus the
+ * settings its owner fills in the drawer, the tools and sections that read them,
+ * and the HTTP routes under `/ext/<name>`.
  */
-export interface OwnExtension extends Extension {
+export interface Extension extends PiExtension {
 	readonly config?: readonly ExtensionConfigField[];
-	readonly tools?: readonly OwnTool[];
-	readonly sections?: readonly OwnPromptSection[];
+	readonly tools?: readonly Tool[];
+	readonly sections?: readonly PromptSection[];
 	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
 }
 
@@ -481,7 +488,7 @@ function failed(text: string): SlackToolResult {
  * call as `api.config.botToken` — the settings as they are saved at that
  * moment, so a token saved a second ago is the one this call uses.
  */
-export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; readonly apiBase?: string } = {}): OwnTool {
+export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; readonly apiBase?: string } = {}): Tool {
 	return {
 		name: "slack_post_message",
 		description:
@@ -544,7 +551,7 @@ export interface SlackExtensionOptions {
  * `slack_post_message`. It holds no state: every call is handed its settings
  * (`api.config`, `ctx.config`), read fresh by ownagent.
  */
-export function createSlackExtension(options: SlackExtensionOptions = {}): OwnExtension {
+export function createSlackExtension(options: SlackExtensionOptions = {}): Extension {
 	const now = options.now ?? (() => Date.now());
 	const apiBase = options.apiBase ?? SLACK_API_BASE;
 	const callFetch: SlackFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
