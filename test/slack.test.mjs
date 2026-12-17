@@ -5,6 +5,8 @@
 //  - 봇 메시지 무시, app_mention·DM 만 처리, 멘션 태그 제거
 //  - 즉시 200 + waitUntil 안에서 ctx.run(스레드 매핑) → chat.postMessage 답장
 //  - slack_post_message 도구(토큰 없음·정상·Slack 오류)
+//  - 설정은 호출마다 넘어온다: 도구는 api.config, 라우트는 ctx.config 를 읽고,
+//    이 패키지에는 기억해 둔 설정도 onConfig 훅도 없다
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
@@ -13,8 +15,6 @@ import {
 	SLACK_CONFIG_FIELDS,
 	createSlackExtension,
 	postSlackMessage,
-	setSlackConfig,
-	slackConfig,
 	slackMessageOf,
 	stripLeadingMention,
 	verifySlackSignature
@@ -96,6 +96,14 @@ function httpContext(options = {}) {
 	};
 }
 
+/**
+ * What ownagent hands a tool's `execute()`: the api, with this call's saved
+ * settings as `config` (read from the store at that moment).
+ */
+function toolApi(config = {}) {
+	return { config };
+}
+
 /** The extension wired to the fake Slack API and the fixed clock. */
 function extension(api, options = {}) {
 	return createSlackExtension({ fetch: api.fetch, now: () => NOW, ...options });
@@ -127,6 +135,7 @@ test("확장 모양: 이름·설정·도구가 규격과 같다", () => {
 	assert.deepEqual(slack.tools[0].parameters.required, ["channel", "text"]);
 	assert.deepEqual(Object.keys(slack.tools[0].parameters.properties), ["channel", "text", "thread_ts"]);
 	assert.equal(typeof slack.fetch, "function");
+	assert.equal(slack.onConfig, undefined, "onConfig 훅은 없다: 설정은 호출마다 온다");
 });
 
 // ── 서명 ────────────────────────────────────────────────────────────────
@@ -413,78 +422,87 @@ test("Slack 에 답하기 전에 에이전트의 답을 기다리지 않는다",
 });
 
 // ── 도구 ────────────────────────────────────────────────────────────────
-test("slack_post_message: 토큰이 없으면 분명한 오류를 돌려준다", async () => {
-	setSlackConfig({ signingSecret: SECRET });
-	assert.equal(slackConfig().botToken, undefined);
+test("slack_post_message: 이 호출의 api.config 에 토큰이 없으면 분명한 오류를 돌려준다", async () => {
 	const api = slackApi();
 	const tool = extension(api).tools[0];
-	const result = await tool.execute({ channel: "C1", text: "hi" }, {}, {});
+	const result = await tool.execute({ channel: "C1", text: "hi" }, toolApi({ signingSecret: SECRET }), {});
 	assert.equal(result.isError, true);
 	assert.match(result.output[0].text, /Bot Token is not set/);
 	assert.equal(api.calls.length, 0);
 });
 
-test("slack_post_message: 저장된 토큰으로 channel·text·thread_ts 를 보낸다", async () => {
+test("slack_post_message: api.config 의 토큰으로 channel·text·thread_ts 를 보낸다", async () => {
 	const api = slackApi();
-	setSlackConfig({ botToken: BOT_TOKEN, signingSecret: SECRET });
 	const tool = extension(api).tools[0];
+	const settings = toolApi({ botToken: BOT_TOKEN, signingSecret: SECRET });
 
-	const result = await tool.execute({ channel: "C0CHAN", text: "보고 갑니다", thread_ts: "123.45" }, {}, {});
+	const result = await tool.execute({ channel: "C0CHAN", text: "보고 갑니다", thread_ts: "123.45" }, settings, {});
 	assert.equal(result.isError, undefined);
 	assert.deepEqual(result.details, { channel: "C-SENT", ts: "1700000000.000100" });
 	assert.equal(api.calls[0].url, "https://slack.com/api/chat.postMessage");
 	assert.equal(api.calls[0].headers.Authorization, `Bearer ${BOT_TOKEN}`);
 	assert.deepEqual(api.calls[0].body, { channel: "C0CHAN", text: "보고 갑니다", thread_ts: "123.45" });
 
-	const noThread = await tool.execute({ channel: "C0CHAN", text: "스레드 없이" }, {}, {});
+	const noThread = await tool.execute({ channel: "C0CHAN", text: "스레드 없이" }, settings, {});
 	assert.equal(noThread.isError, undefined);
 	assert.deepEqual(api.calls[1].body, { channel: "C0CHAN", text: "스레드 없이" });
 });
 
 test("slack_post_message: 인자가 비었거나 Slack 이 거절하면 오류 결과", async () => {
 	const api = slackApi();
-	setSlackConfig({ botToken: BOT_TOKEN });
 	const tool = extension(api).tools[0];
+	const settings = toolApi({ botToken: BOT_TOKEN });
 
-	const noChannel = await tool.execute({ text: "hi" }, {}, {});
+	const noChannel = await tool.execute({ text: "hi" }, settings, {});
 	assert.equal(noChannel.isError, true);
 	assert.match(noChannel.output[0].text, /needs a channel/);
 
 	api.respond(() => Response.json({ ok: false, error: "not_in_channel" }));
-	const refused = await tool.execute({ channel: "C1", text: "hi" }, {}, {});
+	const refused = await tool.execute({ channel: "C1", text: "hi" }, settings, {});
 	assert.equal(refused.isError, true);
 	assert.match(refused.output[0].text, /not_in_channel/);
 
 	api.respond(() => new Response("gateway timeout", { status: 504 }));
-	const badGateway = await tool.execute({ channel: "C1", text: "hi" }, {}, {});
+	const badGateway = await tool.execute({ channel: "C1", text: "hi" }, settings, {});
 	assert.equal(badGateway.isError, true);
 	assert.match(badGateway.output[0].text, /HTTP 504/);
 });
 
-test("도구는 마지막으로 받은 요청의 설정을 쓴다 (ownagent 는 fetch 에만 설정을 준다)", async () => {
+test("설정은 호출마다 온다: 새로 저장한 토큰을 다음 호출이 바로 쓰고, 지우면 예전 토큰을 쓰지 않는다", async () => {
+	// ownagent 는 호출마다 저장소에서 설정을 읽어 api.config 로 넘긴다. 이 패키지에는
+	// 이전 호출의 값을 기억하는 곳이 없으므로, 새 토큰은 바로 반영되고 지운 토큰은 남지 않는다.
 	const api = slackApi();
-	const slack = extension(api);
-	setSlackConfig(undefined);
-	const { context } = httpContext({ config: { signingSecret: SECRET, botToken: "xoxb-from-request" } });
-	await slack.fetch(slackRequest({ type: "url_verification", challenge: "c" }), context);
-	assert.equal(slackConfig().botToken, "xoxb-from-request");
+	const tool = extension(api).tools[0];
 
-	const tool = slack.tools[0];
-	const result = await tool.execute({ channel: "C1", text: "설정 확인" }, {}, {});
-	assert.equal(result.isError, undefined);
-	assert.equal(api.calls[0].headers.Authorization, "Bearer xoxb-from-request");
+	const first = await tool.execute({ channel: "C1", text: "처음 토큰" }, toolApi({ botToken: "xoxb-first" }), {});
+	assert.equal(first.isError, undefined);
+	assert.equal(api.calls[0].headers.Authorization, "Bearer xoxb-first");
+
+	const second = await tool.execute({ channel: "C1", text: "바뀐 토큰" }, toolApi({ botToken: "xoxb-second" }), {});
+	assert.equal(second.isError, undefined);
+	assert.equal(api.calls[1].headers.Authorization, "Bearer xoxb-second");
+
+	const cleared = await tool.execute({ channel: "C1", text: "지운 뒤" }, toolApi({}), {});
+	assert.equal(cleared.isError, true);
+	assert.match(cleared.output[0].text, /Bot Token is not set/);
+	assert.equal(api.calls.length, 2, "토큰이 없으면 Slack 을 부르지 않는다");
 });
 
-test("서명이 틀린 요청은 도구의 설정을 바꾸지 않는다", async () => {
-	setSlackConfig({ botToken: "xoxb-good" });
+test("요청의 설정은 그 요청에만 쓰인다: 라우트는 ctx.config, 도구는 자기가 받은 api.config 를 본다", async () => {
 	const api = slackApi();
-	const { context } = httpContext({ config: { signingSecret: SECRET, botToken: "xoxb-evil" } });
-	const response = await extension(api).fetch(
-		slackRequest({ type: "event_callback", event: mention("C1", "1.1", "<@U0BOT> hi") }, { signature: "v0=bad" }),
-		context
-	);
-	assert.equal(response.status, 401);
-	assert.equal(slackConfig().botToken, "xoxb-good");
+	const slack = extension(api);
+	const request = httpContext({ config: { signingSecret: SECRET, botToken: "xoxb-from-request" } });
+	await slack.fetch(slackRequest({ type: "url_verification", challenge: "c" }), request.context);
+
+	const tool = slack.tools[0];
+	const withoutToken = await tool.execute({ channel: "C1", text: "설정 확인" }, toolApi({ signingSecret: SECRET }), {});
+	assert.equal(withoutToken.isError, true);
+	assert.match(withoutToken.output[0].text, /Bot Token is not set/);
+	assert.equal(api.calls.length, 0, "앞선 요청의 토큰을 물려받지 않는다");
+
+	const withToken = await tool.execute({ channel: "C1", text: "설정 확인" }, toolApi({ botToken: "xoxb-from-config" }), {});
+	assert.equal(withToken.isError, undefined);
+	assert.equal(api.calls[0].headers.Authorization, "Bearer xoxb-from-config");
 });
 
 test("postSlackMessage: 토큰이 비면 Slack 을 부르지 않고 던진다", async () => {

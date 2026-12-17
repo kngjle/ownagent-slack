@@ -1,11 +1,12 @@
 /**
  * ownagent-slack — a Slack extension for `ownagent`.
  *
- * It is an `OwnExtension`: pi-durable's `Extension` plus the two things
- * `ownagent` adds — the settings its owner fills in the Extensions drawer, and
- * an HTTP route under `/ext/<name>`. Everything here is Web Standard
- * (`fetch`, `Request`, `Response`, `crypto.subtle`), so the same module bundles
- * into a Cloudflare Worker and into the Node server.
+ * It is an `Extension`: pi-durable's `Extension` (imported here as
+ * `PiExtension`) plus the two things `ownagent` adds — the settings its owner
+ * fills in the Extensions drawer, and an HTTP route under `/ext/<name>`.
+ * Everything here is Web Standard (`fetch`, `Request`, `Response`,
+ * `crypto.subtle`), so the same module bundles into a Cloudflare Worker and
+ * into the Node server.
  *
  * What it does:
  *
@@ -19,14 +20,29 @@
  * - `slack_post_message` — a tool so the agent can post to Slack first, for
  *   example to a channel the owner names in a chat.
  *
- * Settings (`ctx.config`): `botToken` (`xoxb-…`) and `signingSecret`. Both are
- * secret, so `GET /extensions` only says whether one is saved.
+ * Settings: `botToken` (`xoxb-…`) and `signingSecret`, both secret, so
+ * `GET /extensions` only says whether one is saved. `ownagent` hands them to
+ * each call on the object it already passes — `api.config` in
+ * `slack_post_message`'s `execute()`, `ctx.config` in the route — read from the
+ * agent's database at that moment. So there is no copy here to keep in step:
+ * a token saved a second ago is the one the next call runs on.
  */
-import type { Extension, ToolRegistration } from "@earendil-works/pi-durable";
+import type {
+	Agent,
+	Extension as PiExtension,
+	PromptInput as PiPromptInput,
+	PromptSection as PiPromptSection,
+	ToolExecutionApi,
+	ToolRegistration
+} from "@earendil-works/pi-durable";
 
 // ── The contract with ownagent ────────────────────────────────────────────
 // ownagent's `src/agent/extensions.ts` declares these; they are repeated here
-// (type-only) so the package needs no runtime dependency on ownagent.
+// (type-only) so the package needs no runtime dependency on ownagent. The
+// settings arrive on the object each hook is already handed — `api.config` in
+// a tool's `execute()`, `input.config` in a section's `render()`, `ctx.config`
+// in `fetch` — and ownagent reads them from the store on every call, so there is
+// no hook to be told of a change and nothing cached between calls.
 
 /** One setting the extension asks its owner for, shown in the Extensions drawer. */
 export interface ExtensionConfigField {
@@ -52,21 +68,79 @@ export interface ExtensionRunResult {
 	readonly model?: string;
 }
 
+/** `ToolRegistration["execute"]`'s parameters, so the `api` one can be narrowed. */
+type ToolExecute = ToolRegistration["execute"];
+/** pi-durable `PromptSection`'s `render` parameters, so the `input` one can be narrowed. */
+type SectionRender = PiPromptSection["render"];
+
+/**
+ * A conversation's agent as an extension sees it: pi-durable's `Agent`, and
+ * where the agent answers (`url`) — the origin the last request past the token
+ * gate reached it on, absent until one has arrived.
+ */
+export interface AgentSnapshot extends Agent<ToolRegistration<any>> {
+	readonly url?: string;
+}
+
+/**
+ * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
+ * with this extension's saved settings as `config` and an `agent()` that answers
+ * with an `AgentSnapshot` — the agent, and where it is.
+ */
+export interface ToolApi extends ToolExecutionApi {
+	/** The saved settings, secrets included, read at the moment of the call (`{}` when none are declared). */
+	readonly config: Readonly<Record<string, string>>;
+	agent(context: Parameters<ToolExecute>[2]): Promise<AgentSnapshot>;
+}
+
+/** A tool that reads the saved settings as `api.config`, at the moment of its call. */
+export type Tool = Omit<ToolRegistration, "execute"> & {
+	execute(
+		args: Parameters<ToolExecute>[0],
+		api: ToolApi,
+		context: Parameters<ToolExecute>[2]
+	): ReturnType<ToolExecute>;
+};
+
+/**
+ * The `input` a section's `render()` is handed: pi-durable's `PromptInput`
+ * (`PiPromptInput`), whose `agent` is an `AgentSnapshot` and which adds the saved
+ * settings as `config`.
+ */
+export type PromptInput = Omit<PiPromptInput, "agent"> & {
+	readonly agent: AgentSnapshot;
+	readonly config: Readonly<Record<string, string>>;
+};
+
+/** A section that reads the saved settings as `input.config`, at the moment of its render. */
+export type PromptSection = Omit<PiPromptSection, "render"> & {
+	render(
+		input: PromptInput,
+		context: Parameters<SectionRender>[1]
+	): ReturnType<SectionRender>;
+};
+
 /** What an extension's `fetch` gets for one request under `/ext/<name>`. */
 export interface ExtensionHttpContext {
-	/** This extension's saved settings, secrets included. */
-	readonly config: Readonly<Record<string, string>>;
 	/** The path after `/ext/<name>`: `""`, `"/events"`. */
 	readonly subpath: string;
 	/** Put a message on a thread and wait for the answer. */
 	run(input: { threadId: string; message: string; model?: string }): Promise<ExtensionRunResult>;
 	/** Hand background work to the runtime, after the response is sent. */
 	waitUntil(promise: Promise<unknown>): void;
+	/** The saved settings, secrets included, read at the moment of the request (`{}` when none are declared). */
+	readonly config: Readonly<Record<string, string>>;
 }
 
-/** ownagent's `OwnExtension`: pi-durable's `Extension` plus settings and a route. */
-export interface OwnExtension extends Extension {
+/**
+ * ownagent's `Extension`: pi-durable's `Extension` (`PiExtension`) plus the
+ * settings its owner fills in the drawer, the tools and sections that read them,
+ * and the HTTP routes under `/ext/<name>`.
+ */
+export interface Extension extends PiExtension {
 	readonly config?: readonly ExtensionConfigField[];
+	readonly tools?: readonly Tool[];
+	readonly sections?: readonly PromptSection[];
 	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
 }
 
@@ -77,25 +151,6 @@ export const SLACK_CONFIG_FIELDS: readonly ExtensionConfigField[] = [
 	{ key: "botToken", label: "Bot Token (xoxb-...)", secret: true, placeholder: "xoxb-..." },
 	{ key: "signingSecret", label: "Signing Secret", secret: true, placeholder: "..." }
 ];
-
-/**
- * The settings the extension last saw.
- *
- * `ownagent` hands an extension's settings to its `fetch` and not to its tools,
- * so the last request remembers them for `slack_post_message`. A host that
- * already knows them can push them with `setSlackConfig()`.
- */
-let savedConfig: Readonly<Record<string, string>> = {};
-
-/** Remember settings for the tools; `undefined` clears them. */
-export function setSlackConfig(config: Readonly<Record<string, string>> | undefined): void {
-	savedConfig = config === undefined ? {} : { ...config };
-}
-
-/** The settings the tools are using right now. */
-export function slackConfig(): Readonly<Record<string, string>> {
-	return savedConfig;
-}
 
 // ── Slack's request signature ─────────────────────────────────────────────
 
@@ -339,8 +394,9 @@ export async function handleSlackRequest(
 		return jsonError(404, `no route at /ext/slack${context.subpath}; the Events API URL is /ext/slack/events`);
 	}
 
-	// The tools cannot see `ctx.config`, so a signed request remembers it for them.
-	const config = context.config ?? {};
+	// The settings ownagent read for this request: the signing secret to verify
+	// Slack with, and the bot token the answer is posted with.
+	const config = context.config;
 
 	const body = await request.text();
 	const signingSecret = (config.signingSecret ?? "").trim();
@@ -356,10 +412,6 @@ export async function handleSlackRequest(
 		nowSeconds: Math.floor(deps.now() / 1000)
 	});
 	if (!verdict.ok) return jsonError(401, `Slack signature check failed: ${verdict.reason}`);
-
-	// Only Slack's own requests reach this point, so only they refresh what the
-	// tools read (a forged body must not change the bot token a tool uses).
-	setSlackConfig(config);
 
 	// Slack repeats a delivery it thinks went unanswered. The first request is
 	// already running its answer, so a repeat must not start a second run.
@@ -426,20 +478,17 @@ export interface SlackToolResult {
 	details?: Record<string, string>;
 }
 
-/** A tool as pi-durable's registry wants it. */
-export type SlackTool = ToolRegistration<object>;
-
 function failed(text: string): SlackToolResult {
 	return { output: [{ type: "text", text }], isError: true };
 }
 
 /**
  * `slack_post_message`: the agent posts to Slack itself, rather than only
- * answering a message someone sent. The token is the one the last signed
- * request saw (`setSlackConfig()`).
+ * answering a message someone sent. The token is the one ownagent hands this
+ * call as `api.config.botToken` — the settings as they are saved at that
+ * moment, so a token saved a second ago is the one this call uses.
  */
-export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; readonly apiBase?: string; readonly token?: () => string } = {}): SlackTool {
-	const token = options.token ?? (() => savedConfig.botToken ?? "");
+export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; readonly apiBase?: string } = {}): Tool {
 	return {
 		name: "slack_post_message",
 		description:
@@ -454,14 +503,14 @@ export function slackPostMessageTool(options: { readonly fetch?: SlackFetch; rea
 			required: ["channel", "text"],
 			additionalProperties: false
 		},
-		async execute(args: unknown): Promise<SlackToolResult> {
+		async execute(args, api): Promise<SlackToolResult> {
 			const input = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : {};
 			const channel = typeof input.channel === "string" ? input.channel.trim() : "";
 			const text = typeof input.text === "string" ? input.text.trim() : "";
 			const threadTs = typeof input.thread_ts === "string" && input.thread_ts.trim() !== "" ? input.thread_ts.trim() : undefined;
 			if (channel === "") return failed("slack_post_message needs a channel: a Slack channel ID such as C0123456789.");
 			if (text === "") return failed("slack_post_message needs the text to post.");
-			const botToken = token().trim();
+			const botToken = (api.config.botToken ?? "").trim();
 			if (botToken === "") {
 				return failed("The Slack Bot Token is not set. Save it in the agent's Extensions drawer (Slack → Bot Token).");
 			}
@@ -498,10 +547,11 @@ export interface SlackExtensionOptions {
 }
 
 /**
- * The Slack extension: settings, the route at `/ext/slack/events`, and
- * `slack_post_message`.
+ * The Slack extension: the settings, the route at `/ext/slack/events`, and
+ * `slack_post_message`. It holds no state: every call is handed its settings
+ * (`api.config`, `ctx.config`), read fresh by ownagent.
  */
-export function createSlackExtension(options: SlackExtensionOptions = {}): OwnExtension {
+export function createSlackExtension(options: SlackExtensionOptions = {}): Extension {
 	const now = options.now ?? (() => Date.now());
 	const apiBase = options.apiBase ?? SLACK_API_BASE;
 	const callFetch: SlackFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
